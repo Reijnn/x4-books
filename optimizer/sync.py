@@ -1,0 +1,137 @@
+"""Keep a folder of e-books optimized for the Xteink X4 in step with the library.
+
+/books is only read. crosspoint/ holds files from
+github.com/crosspoint-reader/calibre-plugins, commit 6eefd7a (MIT), with the
+"local fix" lines in optimizer.py.
+"""
+import os
+import posixpath
+import re
+import shutil
+import time
+import zipfile
+from pathlib import Path
+from urllib.parse import unquote
+
+from lxml import etree
+
+from crosspoint.optimizer import DEVICE_PROFILES, Options, optimize_epub, process_image
+
+SETTLE = 60  # seconds a file must be unchanged, so half-copied books are skipped
+
+
+def epubs(root):
+    return {p.relative_to(root): p.stat() for p in Path(root).rglob("*")
+            if p.suffix.lower() == ".epub" and not p.name.startswith(".") and p.is_file()}
+
+
+DC = "{http://purl.org/dc/elements/1.1/}"
+
+
+def check(path):
+    """Kavita refuses a book when one of these files is not valid XML."""
+    with zipfile.ZipFile(path) as z:
+        for name in z.namelist():
+            if name.lower().endswith((".opf", ".ncx")):
+                etree.fromstring(z.read(name))
+
+
+def fix_title(path, name):
+    """Use the file name if the book has no usable title. Kavita skips it otherwise."""
+    with zipfile.ZipFile(path) as z:
+        items = [(i, z.read(i)) for i in z.infolist()]
+    for n, (info, data) in enumerate(items):
+        if not info.filename.lower().endswith(".opf"):
+            continue
+        root = etree.fromstring(data)
+        title = root.find(f".//{DC}title")
+        # A title such as "0062407805 (N)" has no word in it. "1984" is kept.
+        text = (title.text or "") if title is not None else ""
+        if text.strip() and not (re.search(r"\d{9}", text) and not re.search(r"[^\W\d_]{2}", text)):
+            return
+        if title is None:
+            title = etree.SubElement(root.find("{*}metadata"), DC + "title")
+        title.text = name
+        items[n] = info, etree.tostring(root, xml_declaration=True, encoding="utf-8")
+    with zipfile.ZipFile(path, "w") as z:
+        for info, data in items:
+            z.writestr(info, data)
+
+
+def color_cover(path, src):
+    """Put the cover back in color for Kavita. The reader turns it gray itself."""
+    with zipfile.ZipFile(path) as z:
+        items = [(i, z.read(i)) for i in z.infolist()]
+    opf, data = next((i.filename, d) for i, d in items if i.filename.lower().endswith(".opf"))
+    root = etree.fromstring(data)
+    cover = next((m.get("content") for m in root.iter("{*}meta") if m.get("name") == "cover"), None)
+    href = next((i.get("href") for i in root.iter("{*}item") if i.get("id") == cover), None)
+    if not href:
+        return
+    name = posixpath.normpath(posixpath.join(posixpath.dirname(opf), unquote(href)))
+    with zipfile.ZipFile(src) as z:
+        # The optimizer renames images to .jpg, so compare without the extension.
+        original = next(n for n in z.namelist() if posixpath.splitext(n)[0] == posixpath.splitext(name)[0]
+                        and not n.lower().endswith((".html", ".xhtml", ".htm")))
+        image = process_image(z.read(original), DEVICE_PROFILES["X4"], Options(grayscale=False))[0]
+    with zipfile.ZipFile(path, "w") as z:
+        for info, data in items:
+            z.writestr(info, image if info.filename == name else data)
+
+
+def target(path):
+    """Kavita ignores books that are not in a folder, so those get their own."""
+    return path if len(path.parts) > 1 else Path(path.stem) / path
+
+
+def convert(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp")
+    try:
+        # A failed image leaves broken links in the copy, so use the original then.
+        if optimize_epub(str(src), str(tmp), DEVICE_PROFILES["X4"], Options())["errors"]:
+            raise ValueError("an image could not be converted")
+        check(tmp)
+        color_cover(tmp, src)
+        result = "optimized"
+    except Exception as exc:
+        shutil.copyfile(src, tmp)
+        result = f"copied unchanged ({exc})"
+    try:
+        fix_title(tmp, src.stem)
+    except Exception as exc:
+        print(f"title not checked: {dst.name} ({exc})")
+    # The copy gets the original's date: a different date means the book changed.
+    shutil.copystat(src, tmp)
+    os.replace(tmp, dst)
+    print(f"{result}: {dst.name}, {src.stat().st_size / 1e6:.1f} -> {dst.stat().st_size / 1e6:.1f} MB")
+
+
+def sync(books, out):
+    books, out = Path(books), Path(out)
+    originals, copies = epubs(books), epubs(out)
+    for path, stat in originals.items():
+        if time.time() - max(stat.st_mtime, stat.st_ctime) < SETTLE:
+            continue
+        copy = target(path)
+        if copy not in copies or int(copies[copy].st_mtime) != int(stat.st_mtime):
+            convert(books / path, out / copy)
+    if not originals:  # more likely a missing disk than an empty library
+        return
+    for path in copies.keys() - {target(p) for p in originals}:
+        (out / path).unlink()
+        print(f"removed: {path.name}")
+        for folder in (out / path).parents:
+            if folder == out or any(folder.iterdir()):
+                break
+            folder.rmdir()
+
+
+if __name__ == "__main__":
+    print("watching /books")
+    while True:
+        try:
+            sync("/books", "/out")
+        except Exception as exc:  # for example a disk that is briefly gone
+            print(f"error, trying again: {exc!r}")
+        time.sleep(60)

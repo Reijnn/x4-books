@@ -1,0 +1,35 @@
+name: x4-books
+
+services:
+  # Makes copies of your books for the Xteink X4. Your originals are only read.
+  optimizer:
+    build: ./optimizer
+    user: ${PUID}:${PGID}
+    network_mode: none
+    volumes:
+      - type: bind
+        source: ${BOOKS}
+        target: /books
+        read_only: true
+        bind:
+          create_host_path: false # a typing error gives a message, not an empty folder
+      - type: bind
+        source: ${COPIES}
+        target: /out
+        bind:
+          create_host_path: false
+    mem_limit: 1g
+    restart: unless-stopped
+
+  # Shows the copies as a catalog your reader can open
+  kavita:
+    image: lscr.io/linuxserver/kavita:latest
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+    volumes:
+      - ./kavita:/config
+      - ${COPIES}:/books:ro
+    ports:
+      - ${PORT}:5000
+    restart: unless-stopped
