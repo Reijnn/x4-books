@@ -40,7 +40,7 @@ See what the optimizer does with `docker compose logs -f optimizer`.
 ## Good to know
 
 - Books you delete or replace are also deleted or replaced in the copies.
-- If a book cannot be optimized, the copy is the original file.
+- If a book cannot be optimized, or takes more than 5 minutes or too much memory, the copy is the original file.
 - Keep Kavita on your home network. Do not open its port to the internet.
 - After downloading a new version of this project, run `docker compose up -d --build`.
 - Tests: `docker compose run --rm optimizer python test_sync.py`

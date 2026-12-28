@@ -4,9 +4,11 @@
 github.com/crosspoint-reader/calibre-plugins, commit 6eefd7a (MIT), with the
 "local fix" lines in optimizer.py.
 """
+import multiprocessing
 import os
 import posixpath
 import re
+import resource
 import shutil
 import time
 import zipfile
@@ -17,6 +19,8 @@ from lxml import etree
 
 from crosspoint.optimizer import DEVICE_PROFILES, Options, optimize_epub, process_image
 
+TIME_LIMIT = 300  # seconds per book
+MEMORY_LIMIT = 900 * 1024**2  # per book, below mem_limit in docker-compose.yml
 SETTLE = 60  # seconds a file must be unchanged, so half-copied books are skipped
 
 
@@ -84,23 +88,44 @@ def target(path):
     return path if len(path.parts) > 1 else Path(path.stem) / path
 
 
+def optimize(src, tmp):
+    # A failed image leaves broken links in the copy, so use the original then.
+    if optimize_epub(str(src), str(tmp), DEVICE_PROFILES["X4"], Options())["errors"]:
+        raise ValueError("an image could not be converted")
+    check(tmp)
+    color_cover(tmp, src)
+    fix_title(tmp, src.stem)
+
+
+def limited(work, *args):
+    """Run in its own process, so a broken or harmful book cannot hang or crash the job."""
+    def child():
+        resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
+        try:
+            work(*args)
+        except Exception as exc:
+            print(f"{work.__name__} failed: {exc!r}"[:300], flush=True)
+            os._exit(1)
+
+    process = multiprocessing.get_context("fork").Process(target=child)
+    process.start()
+    process.join(TIME_LIMIT)
+    if process.is_alive():
+        print(f"{work.__name__} stopped: took longer than {TIME_LIMIT} seconds")
+        process.kill()
+        process.join()
+    return process.exitcode == 0
+
+
 def convert(src, dst):
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.tmp")
-    try:
-        # A failed image leaves broken links in the copy, so use the original then.
-        if optimize_epub(str(src), str(tmp), DEVICE_PROFILES["X4"], Options())["errors"]:
-            raise ValueError("an image could not be converted")
-        check(tmp)
-        color_cover(tmp, src)
-        result = "optimized"
-    except Exception as exc:
+    result = "optimized"
+    if not limited(optimize, src, tmp):
+        result = "copied unchanged"
         shutil.copyfile(src, tmp)
-        result = f"copied unchanged ({exc})"
-    try:
-        fix_title(tmp, src.stem)
-    except Exception as exc:
-        print(f"title not checked: {dst.name} ({exc})")
+        if not limited(fix_title, tmp, src.stem):
+            shutil.copyfile(src, tmp)
     # The copy gets the original's date: a different date means the book changed.
     shutil.copystat(src, tmp)
     os.replace(tmp, dst)

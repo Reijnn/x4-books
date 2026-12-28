@@ -98,6 +98,20 @@ with tempfile.TemporaryDirectory() as tmp:
     sync.sync(src, out)
     assert not (out / "Author/Two").exists() and (out / a).exists()
 
+    # Harmful files: one unpacks to 3 GB, one keeps a search pattern busy for ages.
+    sync.TIME_LIMIT = 5
+    for name, content in (("bomb", b"\0" * 1024**2), ("slow", b'<svg><image href="a">' * 20_000)):
+        bad = Path("Harmful") / f"{name}.epub"
+        book(src / bad, "x")
+        with zipfile.ZipFile(src / bad, "a", zipfile.ZIP_DEFLATED) as z:
+            with z.open("big.xhtml", "w", force_zip64=True) as f:
+                for _ in range(3000 if name == "bomb" else 1):
+                    f.write(content)
+        sync.sync(src, out)
+        assert (out / bad).read_bytes() == (src / bad).read_bytes(), f"{name}: the original is used"
+        (src / bad).unlink()
+    sync.sync(src, out)
+
     sync.sync(Path(tmp, "missing"), out)
     assert (out / a).exists(), "a missing library must not empty the copies"
 print("all checks passed")
