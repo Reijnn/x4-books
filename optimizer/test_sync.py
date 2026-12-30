@@ -85,6 +85,23 @@ with tempfile.TemporaryDirectory() as tmp:
     assert Image.open(io.BytesIO(zipfile.ZipFile(out / a).read("p.jpg"))).mode == "L", "other images are gray"
     (src / d).unlink()
 
+    e = Path("Author/Clash/e.epub")
+    book(src / e, 'clash <img src="p.jpg"/><img src="xp.png"/>', opf=OPF.replace("</metadata>", '<meta name="cover" content="j"/></metadata>').replace(
+        "<manifest>", '<manifest><item id="j" href="p.jpg" media-type="image/jpeg"/><item id="x" href="xp.png" media-type="image/png"/>'))
+    with zipfile.ZipFile(src / e, "a") as z:
+        for name, color, kind in (("p.jpg", "blue", "JPEG"), ("xp.png", "red", "PNG")):
+            buf = io.BytesIO()
+            Image.new("RGB", (1500, 2000), color).save(buf, kind)
+            z.writestr(name, buf.getvalue())
+    sync.convert(src / e, out / e)
+    with zipfile.ZipFile(out / e) as z:
+        assert sorted(n for n in z.namelist() if n.endswith(".jpg")) == ["p-png.jpg", "p.jpg", "xp.jpg"], "p.png and p.jpg stay two files"
+        for link in (b'"p-png.jpg"', b'"p.jpg"', b'"xp.jpg"'):
+            assert link in z.read("a.xhtml") and link in z.read("c.opf")
+        r, _, b_ = Image.open(io.BytesIO(z.read("p.jpg"))).getpixel((100, 100))
+        assert b_ > 200 > r, "the cover is the picture the book names"
+    (src / e).unlink()
+
     done = (out / a).stat().st_ino
     sync.sync(src, out)
     assert (out / a).stat().st_ino == done, "unchanged books are not done again"

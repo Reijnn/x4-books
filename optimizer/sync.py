@@ -10,14 +10,16 @@ import posixpath
 import re
 import resource
 import shutil
+import tempfile
 import time
 import zipfile
 from pathlib import Path
-from urllib.parse import unquote
+from collections import Counter
+from urllib.parse import quote, unquote
 
 from lxml import etree
 
-from crosspoint.optimizer import DEVICE_PROFILES, Options, optimize_epub, process_image
+from crosspoint.optimizer import DEVICE_PROFILES, RENAME_RE, Options, optimize_epub, process_image
 
 TIME_LIMIT = 300  # seconds per book
 MEMORY_LIMIT = 900 * 1024**2  # per book, below mem_limit in docker-compose.yml
@@ -35,6 +37,8 @@ DC = "{http://purl.org/dc/elements/1.1/}"
 def check(path):
     """Kavita refuses a book when one of these files is not valid XML."""
     with zipfile.ZipFile(path) as z:
+        if len(set(z.namelist())) < len(z.namelist()):
+            raise ValueError("two files have the same name")
         for name in z.namelist():
             if name.lower().endswith((".opf", ".ncx")):
                 etree.fromstring(z.read(name))
@@ -88,13 +92,49 @@ def target(path):
     return path if len(path.parts) > 1 else Path(path.stem) / path
 
 
+def unique_images(src, folder):
+    """The optimizer turns cover.png into cover.jpg, also when the book already has a cover.jpg.
+
+    Returns a copy in which such a file is called cover-png.png, or src if there are none.
+    """
+    with zipfile.ZipFile(src) as z:
+        names = z.namelist()
+        count = Counter(RENAME_RE.sub(".jpg", n) for n in names)
+        clashes = {posixpath.basename(n) for n in names
+                   if RENAME_RE.search(n) and count[RENAME_RE.sub(".jpg", n)] > 1}
+        if not clashes:
+            return src
+        new = {n: "{0}-{1}.{1}".format(*n.rsplit(".", 1)) for n in clashes}
+        new |= {quote(old): quote(name) for old, name in new.items()}
+        # Links hold only the name or end in /name, so mycover.png is left alone.
+        link = re.compile(r"""(?<=["'(/])(%s)(?=["')#?\s])""" % "|".join(map(re.escape, new)))
+        copy = Path(folder, "book.epub")
+        with zipfile.ZipFile(copy, "w") as out:
+            for info in z.infolist():
+                data = z.read(info)
+                folder_name, name = posixpath.split(info.filename)
+                if name in clashes:
+                    info.filename = posixpath.join(folder_name, new[name])
+                elif name.lower().endswith((".opf", ".ncx", ".xhtml", ".html", ".htm", ".css")):
+                    # surrogateescape gives bytes that are not UTF-8 back unchanged.
+                    text = data.decode("utf-8", "surrogateescape")
+                    data = link.sub(lambda m: new[m[1]], text).encode("utf-8", "surrogateescape")
+                out.writestr(info, data)
+    return copy
+
+
 def optimize(src, tmp):
+    with tempfile.TemporaryDirectory() as folder:
+        optimize_unique(unique_images(src, folder), tmp, src.stem)
+
+
+def optimize_unique(src, tmp, name):
     # A failed image leaves broken links in the copy, so use the original then.
     if optimize_epub(str(src), str(tmp), DEVICE_PROFILES["X4"], Options())["errors"]:
         raise ValueError("an image could not be converted")
     check(tmp)
     color_cover(tmp, src)
-    fix_title(tmp, src.stem)
+    fix_title(tmp, name)
 
 
 def limited(work, *args):
