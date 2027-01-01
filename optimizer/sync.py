@@ -1,4 +1,4 @@
-"""Keep a folder of e-books optimized for the Xteink X4 in step with the library.
+"""Keep a folder of e-books optimized for an Xteink reader in step with the library.
 
 /books is only read. crosspoint/ holds files from
 github.com/crosspoint-reader/calibre-plugins, commit 6eefd7a (MIT), with the
@@ -24,6 +24,7 @@ from crosspoint.optimizer import DEVICE_PROFILES, RENAME_RE, Options, optimize_e
 TIME_LIMIT = 300  # seconds per book
 MEMORY_LIMIT = 900 * 1024**2  # per book, below mem_limit in docker-compose.yml
 SETTLE = 60  # seconds a file must be unchanged, so half-copied books are skipped
+DEVICE = os.environ.get("DEVICE", "").upper() or "X4"  # the screen the copies are made for
 
 
 def epubs(root):
@@ -81,7 +82,7 @@ def color_cover(path, src):
         # The optimizer renames images to .jpg, so compare without the extension.
         original = next(n for n in z.namelist() if posixpath.splitext(n)[0] == posixpath.splitext(name)[0]
                         and not n.lower().endswith((".html", ".xhtml", ".htm")))
-        image = process_image(z.read(original), DEVICE_PROFILES["X4"], Options(grayscale=False))[0]
+        image = process_image(z.read(original), DEVICE_PROFILES[DEVICE], Options(grayscale=False))[0]
     with zipfile.ZipFile(path, "w") as z:
         for info, data in items:
             z.writestr(info, image if info.filename == name else data)
@@ -130,7 +131,7 @@ def optimize(src, tmp):
 
 def optimize_unique(src, tmp, name):
     # A failed image leaves broken links in the copy, so use the original then.
-    if optimize_epub(str(src), str(tmp), DEVICE_PROFILES["X4"], Options())["errors"]:
+    if optimize_epub(str(src), str(tmp), DEVICE_PROFILES[DEVICE], Options())["errors"]:
         raise ValueError("an image could not be converted")
     check(tmp)
     color_cover(tmp, src)
@@ -172,8 +173,20 @@ def convert(src, dst):
     print(f"{result}: {dst.name}, {src.stat().st_size / 1e6:.1f} -> {dst.stat().st_size / 1e6:.1f} MB")
 
 
+def redo_if_device_changed(out, copies):
+    """Date the copies back when they were made for another screen, so they are made again."""
+    marker = out / ".device"
+    made_for = marker.read_text() if marker.exists() else "X4"  # older versions left no note
+    if made_for != DEVICE:
+        print(f"the copies were made for the {made_for}, doing them again for the {DEVICE}")
+        for path in copies:
+            os.utime(out / path, (0, 0))
+    marker.write_text(DEVICE)
+
+
 def sync(books, out):
     books, out = Path(books), Path(out)
+    redo_if_device_changed(out, epubs(out))
     originals, copies = epubs(books), epubs(out)
     for path, stat in originals.items():
         if time.time() - max(stat.st_mtime, stat.st_ctime) < SETTLE:
@@ -193,7 +206,9 @@ def sync(books, out):
 
 
 if __name__ == "__main__":
-    print("watching /books")
+    if DEVICE not in DEVICE_PROFILES:
+        raise SystemExit(f"DEVICE is {DEVICE!r} in .env, it has to be one of: {', '.join(DEVICE_PROFILES)}")
+    print(f"watching /books, making copies for the {DEVICE}")
     while True:
         try:
             sync("/books", "/out")

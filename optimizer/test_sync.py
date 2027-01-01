@@ -9,6 +9,8 @@ from PIL import Image
 
 import sync
 
+sync.DEVICE = "X4"  # whatever .env says
+
 OPF = ('<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="i"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
        '<dc:identifier id="i">x</dc:identifier><dc:title>T</dc:title><dc:creator>A</dc:creator></metadata><manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>'
        '<item id="p" href="p.png" media-type="image/png"/></manifest><spine><itemref idref="a"/></spine></package>')
@@ -128,6 +130,14 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (out / bad).read_bytes() == (src / bad).read_bytes(), f"{name}: the original is used"
         (src / bad).unlink()
     sync.sync(src, out)
+
+    sync.DEVICE = "X3"
+    sync.sync(src, out)
+    with zipfile.ZipFile(out / a) as z:
+        assert Image.open(io.BytesIO(z.read("p.jpg"))).size == (528, 704), "a new screen means new copies"
+    done = (out / a).stat().st_ino
+    sync.sync(src, out)
+    assert (out / a).stat().st_ino == done, "and only once"
 
     sync.sync(Path(tmp, "missing"), out)
     assert (out / a).exists(), "a missing library must not empty the copies"

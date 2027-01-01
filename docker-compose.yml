@@ -1,11 +1,13 @@
 name: x4-books
 
 services:
-  # Makes copies of your books for the Xteink X4. Your originals are only read.
+  # Makes copies of your books for your Xteink reader. Your originals are only read.
   optimizer:
     build: ./optimizer
     user: ${PUID}:${PGID}
     network_mode: none
+    environment:
+      - DEVICE=${DEVICE:-X4}
     volumes:
       - type: bind
         source: ${BOOKS}
